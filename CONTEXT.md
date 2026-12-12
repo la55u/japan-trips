@@ -99,11 +99,12 @@ Fetch flow per query (`fetch_with_retry`), with 30-second HTTP timeouts and a sh
    (sideFreebird/errorHasStatus) after the payload, which made plain
    `json.loads` fail with "Extra data" (~11/450 pages in one run, all recovered
    by retry; raw_decode ends the failure class).
-   - Normal variant: `payload[3][0]` = itineraries; each entry parsed by
-     `_itinerary_from_entry(k)` where `k[0]` = [type, airlines, segments] and
-     `k[1][0]` = [None, price]; blob at `k[1][1]` (used for the Select-flight RPC).
-     Short/empty `payload` or empty `payload[3]` / RPC `block` return `[], suggestions`
-     instead of raising `IndexError`.
+   - Normal variant: `payload[2][0]` ("Best flights") and `payload[3][0]` ("Other
+     flights") = itineraries; each entry parsed by `_itinerary_from_entry(k)` where
+     `k[0]` = [type, airlines, segments] and `k[1][0]` = [None, price]; blob at
+     `k[1][1]` (used for the Select-flight RPC). Short/empty `payload` or empty
+     `payload[2]`/`payload[3]` / RPC `block` return `[], suggestions` instead of
+     raising `IndexError`.
    - Null variant (`payload[3]` None or empty): page embeds NO itineraries (and `payload[6]`
      may hold nearby-date suggestions `_suggestions`). Whenever `not itins` and either
      suggestions OR `_rpc_extras(page)` are present, `fetch_rpc_itins` replays the
@@ -114,8 +115,11 @@ Fetch flow per query (`fetch_with_retry`), with 30-second HTTP timeouts and a sh
      where token matches regex `[A-Za-z0-9_-]{6,}-{6,}[A-Za-z0-9_-]{6,}`
      (dash count varies!).
    - Verification interstitial (`sgsync-verification` / `<title>Verifying...</title>`):
-     classified explicitly in `parse_payload` so `fetch_with_retry` triggers a 60s
-     `gate.cooldown` instead of hammering rapid retries.
+     classified explicitly in `parse_payload` for clear logging. Because `sgsync`
+     triggers randomly on ~15–20% of datacenter GETs (while concurrent requests succeed
+     immediately), it uses normal retry backoff instead of a per-attempt 60s
+     `gate.cooldown` (which would stretch 450 queries past the 120-min CI timeout);
+     sustained throttling is still caught by `consec_fail >= 5`.
    - `errorHasStatus: true` suffix is NOT an exception anymore — same handling as
      no-results variant (harvest suggestions).
    - Retry: transport, HTTP, parser, and unrecognized-response failures retry 3× with

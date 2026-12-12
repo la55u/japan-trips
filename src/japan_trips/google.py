@@ -348,22 +348,27 @@ def parse_payload(html_text):
     if "errorHasStatus" in js[end:]:
         log.debug("google error-status page (treated as no-exact-results)")
     suggestions = _suggestions(payload)
-    if (
-        not isinstance(payload, list)
-        or len(payload) <= 3
-        or not isinstance(payload[3], list)
-        or not payload[3]
-        or payload[3][0] is None
-    ):
+    if not isinstance(payload, list) or len(payload) <= 2:
         return [], suggestions
     itins = []
-    for k in payload[3][0]:
-        try:
-            it = _itinerary_from_entry(k)
-        except (IndexError, KeyError, TypeError):
-            it = None
-        if it:
-            itins.append(it)
+    seen = set()
+    for idx in (2, 3):
+        if len(payload) <= idx or not isinstance(payload[idx], list) or not payload[idx]:
+            continue
+        entries = payload[idx][0]
+        if not isinstance(entries, list):
+            continue
+        for k in entries:
+            try:
+                it = _itinerary_from_entry(k)
+            except (IndexError, KeyError, TypeError):
+                it = None
+            if not it:
+                continue
+            key = (it["route"], it["dep"], it["price"])
+            if key not in seen:
+                seen.add(key)
+                itins.append(it)
     return itins, suggestions
 
 
@@ -382,8 +387,7 @@ def fetch_with_retry(q, attempts=3, gate=None):
         except Exception as e:  # noqa: BLE001 - retry all transport/parser failures
             last = f"{type(e).__name__}: {e}"
             if gate and any(
-                x in last.lower()
-                for x in ("captcha", "verification", "http 403", "http 429")
+                x in last.lower() for x in ("captcha", "http 403", "http 429")
             ):
                 gate.cooldown(60)
             if i < attempts - 1:
