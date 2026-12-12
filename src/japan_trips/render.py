@@ -26,6 +26,7 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
     huf = cfg["currency"]["huf_per_eur"]
     bucket_counts = {}
     shown = []
+    seen_keys = set()
     for it in itins:
         trip_days = (date.fromisoformat(it["d2"]) - date.fromisoformat(it["d1"])).days
         bucket = (it["out_origin"], trip_days)
@@ -33,18 +34,48 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
             continue
         bucket_counts[bucket] = bucket_counts.get(bucket, 0) + 1
         shown.append(it)
+        seen_keys.add(it["key"])
+    # Also ensure the top_n cheapest base-airfare rows per bucket are included
+    # so default airfare sorting (with bags/transfers unchecked) never misses
+    # cheap-fare rows whose higher transfer costs pushed them down the total list.
+    fare_bucket_counts = {}
+    for it in sorted(
+        itins, key=lambda x: x.get("fare_base", x["airfare"])
+    ):
+        trip_days = (date.fromisoformat(it["d2"]) - date.fromisoformat(it["d1"])).days
+        bucket = (it["out_origin"], trip_days)
+        if fare_bucket_counts.get(bucket, 0) >= top_n:
+            continue
+        fare_bucket_counts[bucket] = fare_bucket_counts.get(bucket, 0) + 1
+        if it["key"] not in seen_keys:
+            shown.append(it)
+            seen_keys.add(it["key"])
 
-    best_rt = next((i for i in itins if i["kind"] == "RT"), None)
-    best_oj = next((i for i in itins if i["kind"] == "OJ"), None)
-    best_ss = next((i for i in itins if i["kind"] == "SS"), None)
+    def _base_fare(it):
+        return it.get("fare_base", it["airfare"])
 
-    def card(label, it, best=False):
+    by_base = sorted(itins, key=_base_fare)
+    best_all = by_base[0] if by_base else None
+    best_rt = next((i for i in by_base if i["kind"] == "RT"), None)
+    best_oj = next((i for i in by_base if i["kind"] == "OJ"), None)
+    best_ss = next((i for i in by_base if i["kind"] == "SS"), None)
+
+    def card(label, it, card_id, best=False):
         cls = "card best" if best else "card"
         if not it:
-            return f'<div class="{cls}"><div class="card-label">{label}</div><div class="card-value">no data yet</div></div>'
+            return (
+                f'<div class="{cls}" data-card="{card_id}">'
+                f'<div class="card-top"><div class="card-label">{label}</div>'
+                f'<span class="card-mode">Base fare</span></div>'
+                f'<div class="card-value">no data yet</div>'
+                f'<div class="card-sub">&nbsp;</div></div>'
+            )
+        val = _base_fare(it)
         return (
-            f'<div class="{cls}"><div class="card-label">{label}</div>'
-            f'<div class="card-value" data-eur="{it["total"]:.0f}">{it["total"]:.0f} <span class="cur">EUR</span></div>'
+            f'<div class="{cls}" data-card="{card_id}">'
+            f'<div class="card-top"><div class="card-label">{label}</div>'
+            f'<span class="card-mode">Base fare</span></div>'
+            f'<div class="card-value" data-eur="{val:.0f}">{val:.0f} <span class="cur">EUR</span></div>'
             f'<div class="card-sub">{html.escape(it["label"])}</div></div>'
         )
 
@@ -110,6 +141,10 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
             "SS": "Open jaw · OTA" if is_ss_oj else "Round trip · OTA",
         }[it["kind"]]
         route_txt = f"{it['out_origin']} → {it['in_city']} · {it['out_city']} → {it['ret_dest']}"
+        route_td = (
+            f'<span class="rleg">{html.escape(it["out_origin"])} → {html.escape(it["in_city"])}</span>'
+            f'<span class="rleg">{html.escape(it["out_city"])} → {html.escape(it["ret_dest"])}</span>'
+        )
         delta_html = ""
         if it["key"] in prev and prev[it["key"]] != it["total"]:
             diff = it["total"] - prev[it["key"]]
@@ -126,10 +161,10 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
             None if is_gf_oj else it["d2"],
             cfg,
         )
-        gf_links.append(("Google", q1.url()))
+        gf_links.append(("Google out" if is_gf_oj else "Google", q1.url()))
         if is_gf_oj:
             q2 = build_query("OW", it["out_city"], it["ret_dest"], it["d2"], None, cfg)
-            gf_links.append(("Google", q2.url()))
+            gf_links.append(("Google ret", q2.url()))
         if it["kind"] == "SS":
             if is_ss_oj:
                 gf_links.append(
@@ -160,16 +195,19 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
                     )
                 )
         links = " ".join(
-            f'<a class="gf" href="{u}" target="_blank" rel="noopener">{name} ↗</a>'
+            f'<a class="gf{" gf-ss" if name == "Skyscanner" else ""}" href="{u}" target="_blank" rel="noopener">{name} ↗</a>'
             for name, u in gf_links
         )
         tr_items = "; ".join(f"{n} ({v:.0f})" for n, v in it["transfer_items"])
         idx = i - 1
-        badge_cls = (
-            "badge"
-            if it["kind"] == "RT" or (it["kind"] == "SS" and not is_ss_oj)
-            else "badge oj"
-        )
+        if it["kind"] == "RT":
+            badge_cls = "badge"
+        elif it["kind"] == "OJ":
+            badge_cls = "badge oj"
+        elif is_ss_oj:
+            badge_cls = "badge oj ota"
+        else:
+            badge_cls = "badge ota"
         agent_html = ""
         if it["kind"] == "SS":
             extras = []
@@ -214,7 +252,7 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
             f' data-ret-dur="{r.get("dur_h", "") if isinstance(r, dict) else ""}">'
             f'<td class="rank" data-label="#">{i}</td>'
             f'<td><span class="{badge_cls}">{kind_label}</span>{agent_html}</td>'
-            f'<td data-label="Route">{route_txt}</td>'
+            f'<td data-label="Route">{route_td}</td>'
             f'<td data-label="Depart" data-sort="{it["d1"]}">{fmt_date(it["d1"])}</td>'
             f'<td data-label="Return" data-sort="{it["d2"]}">{fmt_date(it["d2"])}</td>'
             f'<td class="num" data-label="Days" data-sort-number="{trip_days}">{trip_days}</td>'
@@ -227,6 +265,8 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
         )
         shown_json.append(
             {
+                "kind": it["kind"],
+                "label": it.get("label", ""),
                 "kind_label": kind_label,
                 "route_txt": route_txt,
                 "d1": it["d1"],
@@ -254,7 +294,7 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
             }
         )
 
-    hist_top = shown[: cfg["scan"]["history_top_n"]]
+    hist_top = itins[: cfg["scan"]["history_top_n"]]
     chart_labels = []
     chart_series = {it["key"]: [] for it in hist_top}
     series_meta = {it["key"]: it for it in hist_top}
@@ -283,7 +323,7 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
         best_per_run.append(min(vals) if vals else None)
 
     datasets = []
-    palette = ["#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f", "#edc948"]
+    palette = ["#2563eb", "#ea580c", "#0891b2", "#7c3aed", "#059669", "#db2777"]
     for idx, (k, vals) in enumerate(chart_series.items()):
         meta = series_meta[k]
         datasets.append(
@@ -293,8 +333,10 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
                 "borderColor": palette[idx % len(palette)],
                 "backgroundColor": palette[idx % len(palette)],
                 "spanGaps": True,
-                "tension": 0.25,
-                "pointRadius": 3,
+                "tension": 0.3,
+                "borderWidth": 2,
+                "pointRadius": 2.5,
+                "pointHoverRadius": 5,
             }
         )
 
@@ -305,9 +347,14 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
             {
                 "label": "Cheapest total (EUR/person)",
                 "data": best_per_run,
-                "borderColor": "#4e79a7",
+                "borderColor": "#2563eb",
+                "backgroundColor": "rgba(37, 99, 235, 0.10)",
+                "fill": True,
                 "spanGaps": True,
-                "tension": 0.25,
+                "tension": 0.3,
+                "borderWidth": 2.2,
+                "pointRadius": 2,
+                "pointHoverRadius": 5,
             }
         ],
     }
@@ -484,10 +531,10 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
     html_doc = html_doc.replace("__ORIGIN_OPTIONS__", origin_options)
     html_doc = html_doc.replace(
         "__CARDS__",
-        card("Cheapest overall", itins[0] if itins else None, best=True)
-        + card("Cheapest round trip", best_rt)
-        + card("Cheapest open jaw", best_oj)
-        + card("Cheapest OTA (Skyscanner)", best_ss),
+        card("Cheapest overall", best_all, "all", best=True)
+        + card("Cheapest round trip", best_rt, "rt")
+        + card("Cheapest open jaw", best_oj, "oj")
+        + card("Cheapest OTA (Skyscanner)", best_ss, "ss"),
     )
     html_doc = html_doc.replace("__STATS__", stats_html)
     html_doc = html_doc.replace("__ROWS__", "\n".join(rows_html))
@@ -518,19 +565,32 @@ TEMPLATE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BUD/VIE -&gt; Japan flight deals</title>
+<title>BUD/VIE &harr; Tokyo/Osaka Flight Deals</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 <link rel="stylesheet" href="assets/results.css">
 </head>
 <body>
+<div class="accent-bar" aria-hidden="true"></div>
 <div class="wrap">
- <div class="top">
-  <h1>BUD/VIE &harr; Tokyo/Osaka deals &mdash; 12&ndash;16 days, <span id="window">__WINDOW__</span></h1>
+ <header class="top">
+  <div class="top-row">
+   <div class="brand">
+    <span class="brand-dot" aria-hidden="true"></span>
+    <h1>BUD/VIE &harr; Tokyo/Osaka</h1>
+   </div>
+   <div class="pills">
+    <span class="pill">__MIN_DAYS__&ndash;__MAX_DAYS__ days</span>
+    <span class="pill pill-window" id="window">__WINDOW__</span>
+   </div>
+  </div>
   <div class="meta">__META__</div>
- </div>
+ </header>
  <div class="cards">__CARDS__</div>
  <div class="toolbar">
-  <div class="seg">
+  <div class="seg" role="group" aria-label="Currency">
    <button id="btn-eur" class="active" onclick="setCur('EUR')">EUR</button>
    <button id="btn-huf" onclick="setCur('HUF')">HUF</button>
   </div>
@@ -548,12 +608,6 @@ TEMPLATE = """<!doctype html>
     <label class="filter">Max leg h
      <input id="filter-leg-max" type="number" min="1" step="1" value="__MAX_LEG_FILTER__" aria-label="Maximum single-leg duration in hours">
     </label>
-    <label class="filter check">Bag fees
-     <input id="filter-bags" type="checkbox" checked aria-label="Include airline bag fees (1 shared checked bag, 1 carry-on pp)">
-    </label>
-    <label class="filter check">Transfers
-     <input id="filter-transfers" type="checkbox" checked aria-label="Include transfer costs (shinkansen, domestic flight, FlixBus)">
-    </label>
     <label class="filter">Trip days
      <span class="day-range">
       <input id="filter-days-min" type="number" min="__MIN_DAYS__" max="__MAX_DAYS__" value="__MIN_DAYS__" aria-label="Minimum trip days">
@@ -561,10 +615,22 @@ TEMPLATE = """<!doctype html>
       <input id="filter-days-max" type="number" min="__MIN_DAYS__" max="__MAX_DAYS__" value="__MAX_DAYS__" aria-label="Maximum trip days">
      </span>
     </label>
+    <div class="toggles">
+     <label class="filter check">
+      <input id="filter-bags" type="checkbox" aria-label="Include airline bag fees (1 shared checked bag, 1 carry-on pp)">
+      <span class="toggle-ui" aria-hidden="true"></span>
+      <span class="toggle-lbl">Bag fees</span>
+     </label>
+     <label class="filter check">
+      <input id="filter-transfers" type="checkbox" aria-label="Include transfer costs (shinkansen, domestic flight, FlixBus)">
+      <span class="toggle-ui" aria-hidden="true"></span>
+      <span class="toggle-lbl">Transfers</span>
+     </label>
+    </div>
    </div>
   </div>
   <div class="panel table-wrap">
-  <table id="tbl">
+  <table id="tbl" class="no-bags no-transfers">
   <thead><tr>
    <th data-k="0">#</th><th data-k="1">Type</th><th data-k="2">Route</th>
    <th data-k="3">Outbound</th><th data-k="4">Return</th><th data-k="5" class="num">Days</th>
@@ -597,20 +663,20 @@ __ROWS__
    last checked more than a day ago — re-verify via the Skyscanner link before booking.
    The <i>Max leg h</i> filter (default 24) hides rows where any single leg is longer —
    raise it to uncover cheaper but slower OTA itineraries (durations turn red above 24h).
-    Untick <i>Bag fees</i> to compare base fares without the airline bag fees —
-    the detail dialog itemizes the fees per airline and direction.
-   Open jaw = sum of two one-ways (verify the true multi-city price via the GF links).
+   By default the table sorts by base <i>Airfare</i> with <i>Bag fees</i> and <i>Transfers</i>
+   unchecked — tick either toggle to add per-airline bag fees or transfer estimates and re-rank;
+   the detail dialog itemizes every component per airline and direction.
+   Open jaw = sum of two one-ways (verify the true multi-city price via the Google links).
    <i>Open jaw · OTA</i> rows come from true Skyscanner multi-city searches (single
    OTA booking for both legs) — still OTA fares with the same caveats.
   Times are local; (+n) = arrival n days after departure; duration includes layovers.
   For round trips the return leg is the actual flight paired with the shown outbound when
   available (fetched via Google's selection API), otherwise a <i>reference</i> (the best
-  one-way on the same date, marked &asymp;) &mdash; verify via the GF links.
+  one-way on the same date, marked &asymp;) &mdash; verify via the Google links.
    Transfers are config estimates, added per person: open jaw = shinkansen;
    round trip = shinkansen + domestic flight; FlixBus per Vienna leg
-   (shinkansen €90, domestic flight €65, FlixBus €15/direction) — untick
-   <i>Transfers</i> to compare fares without them. &Delta; vs previous run. Airport codes carry full names
-  on hover &mdash; or click any row for a detail card.</p>
+   (shinkansen €90, domestic flight €65, FlixBus €15/direction). &Delta; vs previous run.
+   Airport codes carry full names on hover &mdash; or click any row for a detail card.</p>
   </details>
   <div class="charts">
    <div class="chart-box"><h3>Top itineraries &mdash; total price over runs</h3><canvas id="c1"></canvas></div>
@@ -644,7 +710,7 @@ document.querySelectorAll('#tbl th[data-k]').forEach(th => {
   th.dataset.label = th.innerHTML;
   th.addEventListener('click', () => sortBy(th));
 });
-let sortKey = 10, sortAsc = true;
+let sortKey = 8, sortAsc = true;
 const TABLE_LIMIT = __TABLE_LIMIT__;
 function applyFilters() {
   const origin = document.getElementById('filter-origin').value;
@@ -671,7 +737,9 @@ function applyFilters() {
     row.hidden = !show;
     if (show) {
       visible++;
-      row.querySelector('.rank').textContent = visible;
+      const rankEl = row.querySelector('.rank');
+      rankEl.textContent = visible;
+      rankEl.classList.toggle('top-rank', visible <= 3);
     }
   });
 }
@@ -693,7 +761,9 @@ function redrawSort() {
   });
   rows.forEach(r => tb.appendChild(r));
   document.querySelectorAll('#tbl th[data-k]').forEach(th => {
-    th.innerHTML = parseInt(th.dataset.k) === sortKey
+    const active = parseInt(th.dataset.k) === sortKey;
+    th.classList.toggle('sorted', active);
+    th.innerHTML = active
       ? th.dataset.label + ' <span class="ind">' + (sortAsc ? '▲' : '▼') + '</span>'
       : th.dataset.label;
   });
@@ -701,11 +771,44 @@ function redrawSort() {
 }
 function sortBy(th) {
   const k = parseInt(th.dataset.k);
-  if (sortKey === k) sortAsc = !sortAsc; else { sortKey = k; sortAsc = k === 0; }
+  if (sortKey === k) sortAsc = !sortAsc; else { sortKey = k; sortAsc = true; }
   redrawSort();
 }
 function setCur(c) { cur = c; apply(); }
-let includeBags = true, includeTransfers = true;
+let includeBags = false, includeTransfers = false;
+function activePrice(it) {
+  const base = it.fare_base != null ? it.fare_base : it.airfare;
+  return base + (includeBags ? (it.bag_fee_pp || 0) : 0)
+              + (includeTransfers ? (it.transfers || 0) : 0);
+}
+function updateCards() {
+  const mode = includeBags && includeTransfers ? 'All-in'
+    : includeBags ? 'Fare + bags'
+    : includeTransfers ? 'Fare + transfers'
+    : 'Base fare';
+  const buckets = {
+    all: ITINS,
+    rt: ITINS.filter(i => i.kind === 'RT'),
+    oj: ITINS.filter(i => i.kind === 'OJ'),
+    ss: ITINS.filter(i => i.kind === 'SS'),
+  };
+  Object.entries(buckets).forEach(([id, list]) => {
+    const card = document.querySelector(`.card[data-card="${id}"]`);
+    if (!card) return;
+    const modeEl = card.querySelector('.card-mode');
+    if (modeEl) modeEl.textContent = mode;
+    if (!list.length) return;
+    let best = list[0], bestP = activePrice(list[0]);
+    for (let i = 1; i < list.length; i++) {
+      const p = activePrice(list[i]);
+      if (p < bestP) { best = list[i]; bestP = p; }
+    }
+    const valEl = card.querySelector('.card-value');
+    if (valEl) valEl.dataset.eur = bestP.toFixed(0);
+    const subEl = card.querySelector('.card-sub');
+    if (subEl && best.label) subEl.textContent = best.label;
+  });
+}
 function recalc() {
   includeBags = document.getElementById('filter-bags').checked;
   includeTransfers = document.getElementById('filter-transfers').checked;
@@ -723,13 +826,16 @@ function recalc() {
     const fareSpan = fareTd.querySelector('span[data-eur]');
     if (fareSpan) {
       fareSpan.dataset.eur = air.toFixed(0);
-      fareTd.dataset.sortNumber = air.toFixed(2);
+    } else if (fareTd.dataset.eur != null) {
+      fareTd.dataset.eur = air.toFixed(0);
     }
+    fareTd.dataset.sortNumber = air.toFixed(2);
     const totalSpan = totalTd.querySelector('span[data-eur]');
     if (totalSpan) totalSpan.dataset.eur = total.toFixed(0);
     tr.dataset.eurTotal = total.toFixed(2);
     totalTd.dataset.sortNumber = total.toFixed(2);
   });
+  updateCards();
   apply();
 }
 document.getElementById('filter-bags').addEventListener('change', recalc);
@@ -803,14 +909,14 @@ function showDetails(it) {
   const costs = rows.map(([n, v]) =>
     `<tr><td>${n}</td><td>${v}</td></tr>`).join('');
   const links = it.gf_links
-    .map(([name, u]) => `<a href="${u}" target="_blank" rel="noopener">${esc(name)}</a>`)
+    .map(([name, u]) => `<a class="${name === 'Skyscanner' ? 'btn-ss' : ''}" href="${u}" target="_blank" rel="noopener">${esc(name)} ↗</a>`)
     .join('');
   const bagNote = (it.bag_items || []).length
-    ? `<div class="dlg-leg"><b>Bag fees:</b> computed from each airline's published online rates
+    ? `<div class="dlg-note"><b>Bag fees:</b> computed from each airline's published online rates
        for 1 shared checked bag + 1 carry-on per person &mdash; not a verified quote; verify at booking.</div>`
     : '';
   const otaNote = it.ota_base_fare != null
-    ? `<div class="dlg-leg"><b>OTA caveat:</b> this is an agent fare (separate tickets / self-transfer).` +
+    ? `<div class="dlg-note dlg-note-warn"><b>OTA caveat:</b> this is an agent fare (separate tickets / self-transfer).` +
       `${it.self_transfer ? ' This is a self-transfer itinerary.' : ''}` +
       `${it.protected ? ' The provider marks the transfer as protected.' : ''}` +
       `${it.indicative ? ' <b>Indicative:</b> this pair was last checked ' +
@@ -819,8 +925,10 @@ function showDetails(it) {
     : '';
   document.getElementById('dlg-body').innerHTML = `
     <div class="dlg-dates">${fdate(it.d1)} → ${fdate(it.d2)} · ${it.days} days · price per person</div>
-    ${legHtml(it.out, 'Outbound')}
-    ${legHtml(it.ret, 'Return', it.ret_unavailable)}
+    <div class="dlg-legs">
+     ${legHtml(it.out, 'Outbound')}
+     ${legHtml(it.ret, 'Return', it.ret_unavailable)}
+    </div>
     ${bagNote}
     ${otaNote}
     <table class="dlg-costs">
@@ -843,21 +951,29 @@ dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });
 const chartData = __CHART_DATA__;
 const bestChart = __BEST_CHART__;
 const routeChart = __ROUTE_CHART__;
-new Chart(document.getElementById('c3'), {
-  type: 'line', data: routeChart,
-  options: { scales: { y: { title: { display: true, text: 'EUR/person' } } },
-             plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 10 } } } } }
-});
-new Chart(document.getElementById('c1'), {
-  type: 'line', data: chartData,
-  options: { scales: { y: { title: { display: true, text: 'EUR/person' } } },
-             plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 10 } } } } }
-});
-new Chart(document.getElementById('c2'), {
-  type: 'line', data: bestChart,
-  options: { plugins: { legend: { display: false } } }
-});
-apply();
+const chartOpts = {
+  responsive: true,
+  interaction: { mode: 'index', intersect: false },
+  scales: {
+    x: { grid: { display: false }, ticks: { maxTicksLimit: 8, font: { size: 11 }, color: '#64748b' } },
+    y: { grid: { color: 'rgba(15, 23, 42, 0.06)' }, border: { display: false },
+         ticks: { font: { size: 11 }, color: '#64748b', callback: v => v + ' €' } }
+  },
+  plugins: {
+    legend: { position: 'bottom', labels: { usePointStyle: true, boxWidth: 8, padding: 14, font: { size: 11 }, color: '#475569' } },
+    tooltip: { backgroundColor: '#0f172a', padding: 10, cornerRadius: 8, titleFont: { size: 11 }, bodyFont: { size: 11 } }
+  }
+};
+if (typeof Chart !== 'undefined') {
+  Chart.defaults.font.family = '"Plus Jakarta Sans", system-ui, -apple-system, sans-serif';
+  new Chart(document.getElementById('c3'), { type: 'line', data: routeChart, options: chartOpts });
+  new Chart(document.getElementById('c1'), { type: 'line', data: chartData, options: chartOpts });
+  new Chart(document.getElementById('c2'), {
+    type: 'line', data: bestChart,
+    options: { ...chartOpts, plugins: { ...chartOpts.plugins, legend: { display: false } } }
+  });
+}
+recalc();
 </script>
 </body>
 </html>

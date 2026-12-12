@@ -228,7 +228,7 @@ def _parse_rpc_itins(rpc_text, with_envelope=False):
             if not isinstance(section, list):
                 continue
             for block in section:
-                if not isinstance(block, list) or block[0] is None:
+                if not isinstance(block, list) or not block or block[0] is None:
                     continue
                 for el in block:
                     try:
@@ -330,6 +330,11 @@ def _suggestions(payload):
 def parse_payload(html_text):
     m = re.search(r"<script[^>]*ds:1[^>]*>(.*?)</script>", html_text, re.DOTALL)
     if not m:
+        if (
+            "sgsync-verification" in html_text
+            or "<title>Verifying...</title>" in html_text
+        ):
+            raise RuntimeError("Google verification challenge (rate-limited)")
         raise RuntimeError("no data script found in page")
     js = m.group(1)
     try:
@@ -343,7 +348,13 @@ def parse_payload(html_text):
     if "errorHasStatus" in js[end:]:
         log.debug("google error-status page (treated as no-exact-results)")
     suggestions = _suggestions(payload)
-    if payload[3] is None or payload[3][0] is None:
+    if (
+        not isinstance(payload, list)
+        or len(payload) <= 3
+        or not isinstance(payload[3], list)
+        or not payload[3]
+        or payload[3][0] is None
+    ):
         return [], suggestions
     itins = []
     for k in payload[3][0]:
@@ -362,7 +373,7 @@ def fetch_with_retry(q, attempts=3, gate=None):
         try:
             client, page = fetch_html(q, gate)
             itins, suggestions = parse_payload(page)
-            if not itins and suggestions:
+            if not itins and (suggestions or _rpc_extras(page)):
                 rpc = fetch_rpc_itins(client, page, gate)
                 return rpc, None, suggestions, client, page
             if itins:
@@ -371,7 +382,8 @@ def fetch_with_retry(q, attempts=3, gate=None):
         except Exception as e:  # noqa: BLE001 - retry all transport/parser failures
             last = f"{type(e).__name__}: {e}"
             if gate and any(
-                x in last.lower() for x in ("captcha", "http 403", "http 429")
+                x in last.lower()
+                for x in ("captcha", "verification", "http 403", "http 429")
             ):
                 gate.cooldown(60)
             if i < attempts - 1:
@@ -647,7 +659,7 @@ def run_scan(cfg, conn, args, run_ts):
                             raise
                         except Exception as e:  # noqa: BLE001 - fare remains usable
                             log.warning("return-leg fetch failed for %s: %s", key, e)
-                    detail = json.dumps(detail, ensure_ascii=False)
+                    detail = json.dumps(detail, ensure_ascii=False, separators=(",", ":"))
                 except TooLongError as e:
                     # Confirmed Google response: every returned itinerary is
                     # longer than the ranking limit. Record it so the row is
@@ -798,7 +810,7 @@ def run_scan(cfg, conn, args, run_ts):
                         fetched,
                     ),
                 )
-            if err is None and price is not None:
+            if err is None and price is not None and (prev is None or prev[0] != price):
                 conn.execute(
                     "INSERT INTO price_history (key, price, fetched_at) VALUES (?,?,?)",
                     (key, price, fetched),

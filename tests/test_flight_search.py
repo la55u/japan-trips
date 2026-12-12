@@ -794,11 +794,12 @@ class SkyscannerTests(unittest.TestCase):
             "skyscanner.hu",
             2,
         )
-        self.assertIn("skyscanner.hu/transport/flights/multicity", url)
-        self.assertIn("origin0=VIE", url)
-        self.assertIn("destination1=BUD", url)
-        self.assertIn("date0=2027-04-06", url)
-        self.assertIn("date1=2027-04-21", url)
+        self.assertIn(
+            "https://www.skyscanner.hu/transport/d/vie/2027-04-06/tyoa/osaa/2027-04-21/bud/",
+            url,
+        )
+        self.assertIn("adultsv2=2", url)
+        self.assertIn("cabinclass=economy", url)
 
 
 class SchedulerTests(unittest.TestCase):
@@ -1089,6 +1090,32 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(itins, [])
         self.assertEqual(suggestions, [])
 
+    def test_ds1_short_or_empty_payload_does_not_raise_index_error(self):
+        for data_lit in ("[]", "[null,null,[]]", "[null,null,[],[]]"):
+            html = (
+                '<html><script id="ds:1">'
+                f"AF_initDataCallback({{key: 'ds:1', data:{data_lit}}});"
+                "</script></html>"
+            )
+            itins, suggestions = fs.parse_payload(html)
+            self.assertEqual(itins, [])
+            self.assertEqual(suggestions, [])
+
+    def test_rpc_empty_block_does_not_raise_index_error(self):
+        inner = json.dumps([None, None, [[]], [[]]])
+        body = json.dumps([["wrb.fr", "rpc", inner]])
+        itins, recognized = fs._parse_rpc_itins(body, with_envelope=True)
+        self.assertEqual(itins, [])
+        self.assertTrue(recognized)
+
+    def test_verification_interstitial_is_classified(self):
+        html = (
+            "<html><head><title>Verifying...</title>"
+            "<style>.x{animation-name:sgsync-verification-fade}</style></head></html>"
+        )
+        with self.assertRaisesRegex(RuntimeError, "verification"):
+            fs.parse_payload(html)
+
 
 class RenderTests(unittest.TestCase):
     def test_stylesheet_is_external(self):
@@ -1200,6 +1227,11 @@ class RenderTests(unittest.TestCase):
         self.assertIn('id="filter-leg-max"', rendered)
         self.assertIn('value="24"', rendered)
         self.assertIn('id="filter-bags"', rendered)
+        self.assertIn('id="filter-transfers"', rendered)
+        self.assertNotIn('id="filter-bags" type="checkbox" checked', rendered)
+        self.assertNotIn('id="filter-transfers" type="checkbox" checked', rendered)
+        self.assertIn("let sortKey = 8, sortAsc = true;", rendered)
+        self.assertIn('id="tbl" class="no-bags no-transfers"', rendered)
         self.assertRegex(rendered, r'data-out-dur="20\.0"')
         self.assertRegex(rendered, r'data-ret-dur="20\.0"')
         # Scoot: EUR 45 checked fee per direction, 1 shared bag over 2 adults
@@ -1256,6 +1288,78 @@ class DatabaseTests(unittest.TestCase):
 
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["kind"], "RT")
+
+    def test_compact_db_strips_ss_links_and_deduplicates_history(self):
+        cfg = config()
+        cfg["history"]["price_history_days"] = 30
+        conn = fs.init_db(":memory:")
+        self.addCleanup(conn.close)
+        recent = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old = (datetime.now(UTC) - timedelta(days=45)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Legacy v1 rows and current v2 rows
+        conn.execute(
+            "INSERT INTO price_cache (key, kind, origin, dest, d1, price, fetched_at) "
+            "VALUES ('OW|legacy', 'OW', 'BUD', 'TYO', '2027-03-22', 500, ?)",
+            (recent,),
+        )
+        conn.execute(
+            "INSERT INTO price_cache (key, kind, origin, dest, d1, price, fetched_at) "
+            "VALUES ('v2|OW|cur', 'OW', 'BUD', 'TYO', '2027-03-22', 500, ?)",
+            (recent,),
+        )
+        # Consecutive unchanged prices + old point + legacy key
+        conn.executemany(
+            "INSERT INTO price_history (key, price, fetched_at) VALUES (?,?,?)",
+            [
+                ("v2|OW|cur", 500, old),
+                ("v2|OW|cur", 500, recent),
+                ("v2|OW|cur", 500, recent),
+                ("v2|OW|cur", 480, recent),
+                ("OW|legacy", 500, recent),
+            ],
+        )
+        # Skyscanner deal with huge unused link field + legacy row
+        conn.execute(
+            "INSERT INTO skyscanner_prices (key, origin, dest, d1, d2, total_results, "
+            "deals_json, fetched_at, adults, currency) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                "v2_2|BUD|TYO|2027-03-22|2027-04-03",
+                "BUD",
+                "TYO",
+                "2027-03-22",
+                "2027-04-03",
+                1,
+                json.dumps([{"eur": 500, "link": "https://example.com/" + "x" * 500}]),
+                recent,
+                2,
+                "HUF",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO skyscanner_prices (key, origin, dest, d1, d2, total_results, "
+            "deals_json, fetched_at, adults, currency) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("BUD|TYO|old", "BUD", "TYO", "2027-03-22", "2027-04-03", 1, "[]", recent, 2, "HUF"),
+        )
+        conn.commit()
+
+        stats = fs.compact_db(conn, cfg)
+
+        self.assertEqual(stats["ss_links_stripped"], 1)
+        self.assertEqual(stats["legacy_deleted"], 3)
+        deals = json.loads(
+            conn.execute(
+                "SELECT deals_json FROM skyscanner_prices WHERE key LIKE 'v2_2|%'"
+            ).fetchone()[0]
+        )
+        self.assertNotIn("link", deals[0])
+        hist_prices = [
+            r[0]
+            for r in conn.execute(
+                "SELECT price FROM price_history ORDER BY rowid"
+            ).fetchall()
+        ]
+        # 45-day-old row pruned, consecutive duplicate 500 removed -> [500, 480]
+        self.assertEqual(hist_prices, [500.0, 480.0])
 
 
 if __name__ == "__main__":

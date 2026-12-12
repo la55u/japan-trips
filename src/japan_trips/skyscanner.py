@@ -6,25 +6,38 @@ import time
 from datetime import date, timedelta
 from urllib.parse import urlencode as _urlencode
 
-from .config import CACHE_VERSION, OSA, TYO, _age_hours, log, now_iso
+from .config import CACHE_VERSION, CITIES, OSA, TYO, _age_hours, log, now_iso
+
+
+def _ss_place_code(code):
+    code = code.upper()
+    if code in CITIES:
+        return code.lower() + "a"
+    return code.lower()
 
 
 def _ss_url(origin, dest, d1, d2, domain, adults=2):
     fmt = lambda d: d.replace("-", "")[2:]
     return (
         f"https://www.{domain}/transport/flights/"
-        f"{origin.lower()}/{dest.lower()}a/{fmt(d1)}/{fmt(d2)}/"
+        f"{_ss_place_code(origin)}/{_ss_place_code(dest)}/{fmt(d1)}/{fmt(d2)}/"
         f"?adultsv2={adults}&cabinclass=economy&rtn=1"
     )
 
 
 def _ss_multicity_url(legs, domain, adults=2):
-    """Skyscanner multi-city deep link (official referrals schema:
-    origin0/destination0/date0/origin1/... query params, YYYY-MM-DD dates)."""
+    """Skyscanner multi-city search URL:
+    /transport/d/{origin0}/{YYYY-MM-DD}/{dest0}/{origin1}/{YYYY-MM-DD}/{dest1}/."""
+    parts = []
+    for origin, dest, d in legs:
+        parts.extend([_ss_place_code(origin), d, _ss_place_code(dest)])
     params = [("adultsv2", adults), ("cabinclass", "economy")]
-    for i, (origin, dest, d) in enumerate(legs):
-        params += [(f"origin{i}", origin), (f"destination{i}", dest), (f"date{i}", d)]
-    return f"https://www.{domain}/transport/flights/multicity?" + _urlencode(params)
+    return (
+        f"https://www.{domain}/transport/d/"
+        + "/".join(parts)
+        + "/?"
+        + _urlencode(params)
+    )
 
 
 def combo_legs(combo):
@@ -83,11 +96,6 @@ def _parse_skyscanner_payload(body, domain, currency):
         ]
         options = r.get("pricingOptions") or []
         agent_ids = options[0].get("agentIds", []) if options else []
-        link = None
-        if options:
-            items = options[0].get("items") or []
-            if items and items[0].get("url"):
-                link = "https://www." + domain + items[0]["url"]
         deals.append(
             {
                 "price_raw": r["price"]["raw"],
@@ -97,7 +105,6 @@ def _parse_skyscanner_payload(body, domain, currency):
                 "protected": bool(r.get("isProtectedSelfTransfer")),
                 "agents": [agents.get(a, a) for a in agent_ids],
                 "legs": legs,
-                "link": link,
             }
         )
     deals.sort(key=lambda d: d["price_raw"])
@@ -166,7 +173,6 @@ async ([payload, headers, topN, currency]) => {
   for (const r of results.slice(0, topN)) {
     const options = r.pricingOptions || [];
     const aids = options.length ? (options[0].agentIds || []) : [];
-    const items = options.length ? (options[0].items || []) : [];
     const legs = (r.legs || []).map(l => ({
       from: l.origin && l.origin.id, to: l.destination && l.destination.id,
       stops: l.stopCount || 0, dep: l.departure, arr: l.arrival,
@@ -178,7 +184,6 @@ async ([payload, headers, topN, currency]) => {
       currency: r.price && r.price.currencyCode || currency,
       self_transfer: !!r.isSelfTransfer, protected: !!r.isProtectedSelfTransfer,
       agents: aids.map(a => agents[a] || a), legs: legs,
-      link: items[0] && items[0].url ? items[0].url : null,
     });
   }
   return { http: 200, err: '', total: itCtx.totalResults || results.length, deals: deals };
@@ -377,9 +382,6 @@ def skyscanner_spotcheck(cfg, conn, combos):
                             }
                             for l in (d.get("legs") or [])
                         ],
-                        "link": ("https://www." + domain + d["link"])
-                        if d.get("link")
-                        else None,
                     }
                 )
             deals.sort(key=lambda d: d["price_raw"])
@@ -881,6 +883,7 @@ def run_skyscanner_if_due(cfg, conn, args, itins):
         currencies = set()
         for raw_deal in deals[: sk_cfg.get("top_deals", 10)]:
             d = dict(raw_deal)
+            d.pop("link", None)
             currency = (d.get("currency") or expected_currency).upper()
             try:
                 party_eur = _ss_eur(d["price_raw"], currency, huf, eur_per_gbp)
@@ -965,7 +968,7 @@ def run_skyscanner_if_due(cfg, conn, args, itins):
                 d1,
                 d2,
                 total,
-                json.dumps(slim, ensure_ascii=False),
+                json.dumps(slim, ensure_ascii=False, separators=(",", ":")),
                 attempted_at,
                 adults,
                 row_currency,

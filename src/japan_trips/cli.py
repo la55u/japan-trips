@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import time
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .config import load_config, log, now_iso, parse_args, setup_logging
-from .db import init_db
+from .db import compact_db, init_db
 from .google import run_scan
 from .ranking import (
     build_itineraries,
@@ -48,17 +47,6 @@ def main():
     )
 
     if not args.rank_only:
-        retention_cutoff = (
-            datetime.now(UTC)
-            - timedelta(days=cfg.get("history", {}).get("retention_days", 180))
-        ).strftime("%Y-%m-%dT%H:%M:%SZ")
-        conn.execute(
-            "DELETE FROM price_history WHERE fetched_at<?", (retention_cutoff,)
-        )
-        conn.execute(
-            "DELETE FROM itinerary_history WHERE run_ts<?", (retention_cutoff,)
-        )
-        conn.execute("DELETE FROM runs WHERE run_ts<?", (retention_cutoff,))
         for it in itins[: cfg["scan"]["top_n"]]:
             conn.execute(
                 "INSERT INTO itinerary_history (run_ts, itin_key, kind, label, airfare, transfers, total)"
@@ -78,6 +66,7 @@ def main():
             (run_ts, progress["n"], progress["cached"], progress["fail"], ""),
         )
         conn.commit()
+        compact_db(conn, cfg)
         log.info(
             "recorded %d itinerary snapshots + run stats",
             min(len(itins), cfg["scan"]["top_n"]),

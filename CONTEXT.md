@@ -20,7 +20,9 @@ MUST be updated whenever behavior, schema, config, or pipeline changes.**
 - `src/japan_trips/` — the scanner package (installed editable; see Environment):
   - `config.py` — constants (SOCS cookie, CITIES, CACHE_VERSION), CLI args,
     config loading, `now_iso`/`_age_hours` helpers, logging setup.
-  - `db.py` — SQLite schema creation + column migrations (`init_db`).
+  - `db.py` — SQLite schema creation + column migrations (`init_db`) + DB compaction
+    (`compact_db`: strips unused Skyscanner deeplinks, drops legacy cache versions,
+    prunes/deduplicates `price_history`, and runs `VACUUM`).
   - `google.py` — Google Flights pipeline: query building (fast_flights protobuf
     builder), page fetch, ds:1 payload parsing, RPC replays (GetShoppingResults,
     Select-flight), validation/normalization, `run_scan`, cache key builder
@@ -100,22 +102,24 @@ Fetch flow per query (`fetch_with_retry`), with 30-second HTTP timeouts and a sh
    - Normal variant: `payload[3][0]` = itineraries; each entry parsed by
      `_itinerary_from_entry(k)` where `k[0]` = [type, airlines, segments] and
      `k[1][0]` = [None, price]; blob at `k[1][1]` (used for the Select-flight RPC).
-     Segment indices: s[3]=from code, s[4]=from name, s[5]=to name, s[6]=to code,
-     s[8]=dep time, s[10]=arr time, s[11]=duration min, s[20]/s[21]=dep/arr date
-     tuples, s[22]=[airline_code, flight_number, ...].
-   - Null variant (`payload[3]` None): page embeds NO itineraries but `payload[6]`
-     holds nearby-date suggestions (`_suggestions`, structure `payload[6][0][4][0]`,
-     each `[d1, d2, [[None, price], blob], flags]`). In that case
-     `fetch_rpc_itins` replays the browser's `GetShoppingResults` RPC:
+     Short/empty `payload` or empty `payload[3]` / RPC `block` return `[], suggestions`
+     instead of raising `IndexError`.
+   - Null variant (`payload[3]` None or empty): page embeds NO itineraries (and `payload[6]`
+     may hold nearby-date suggestions `_suggestions`). Whenever `not itins` and either
+     suggestions OR `_rpc_extras(page)` are present, `fetch_rpc_itins` replays the
+     browser's `GetShoppingResults` RPC:
      URL `RPC_PATH` + f.sid (`FdrFJe` in HTML) + bl (`cfb2h`) + `&curr=EUR`
      (mandatory — otherwise prices come back in HUF!). Request inner JSON =
      `[[None,None,None,<token>], <ds:1 request template from the page>, 0,0,0,1]`
      where token matches regex `[A-Za-z0-9_-]{6,}-{6,}[A-Za-z0-9_-]{6,}`
      (dash count varies!).
+   - Verification interstitial (`sgsync-verification` / `<title>Verifying...</title>`):
+     classified explicitly in `parse_payload` so `fetch_with_retry` triggers a 60s
+     `gate.cooldown` instead of hammering rapid retries.
    - `errorHasStatus: true` suffix is NOT an exception anymore — same handling as
      no-results variant (harvest suggestions).
-    - Retry: transport, HTTP, parser, and unrecognized-response failures retry 3× with
-      backoff. Only a structurally valid RPC response is accepted as confirmed empty.
+   - Retry: transport, HTTP, parser, and unrecognized-response failures retry 3× with
+     backoff. Only a structurally valid RPC response is accepted as confirmed empty.
 3. Round-trips: after outbound parse, `fetch_return_legs` replays the "Select flight"
    RPC (`inner[0]=[None,<blob of chosen outbound>]`, legs array found structurally via
    `_find_legs_index`, outbound leg[0] rebuilt with segment list at index 8 — the
@@ -151,8 +155,10 @@ Other validation errors (e.g. ReturnValidationError) still count as failures.
   Two row kinds: RT rows (round-trip searches, key `vN_a|origin|dest|d1|d2`) and OJ
   rows (true multi-city open-jaw searches, key
   `vN_a|OJ|out_origin|in_city|out_city|home|d1|d2`; `ss_oj` flag on the itinerary,
-  badge "Open jaw · OTA", Skyscanner link = `/transport/flights/multicity?origin0=..`
-  deep link). OJ validation: leg1 out_origin→in_city on d1, leg2 out_city→home on d2,
+  badge "Open jaw · OTA", Skyscanner link = `/transport/d/{orig0}/{YYYY-MM-DD}/{dest0}/{orig1}/{YYYY-MM-DD}/{dest1}/?adultsv2=..`
+  multi-city search URL using `_ss_place_code`, i.e. `tyoa`/`osaa` for multi-airport
+  cities — the older `/transport/flights/multicity?origin0=...` URL 404s on Skyscanner's
+  `pokemon` fallback microsite, whereas `/transport/d/...` routes to `banana`). OJ validation: leg1 out_origin→in_city on d1, leg2 out_city→home on d2,
   transfers = shinkansen only + FlixBus per VIE endpoint (transfers_for "OJ").
 - Transfers (config `[costs]`): OJ = shinkansen 90; RT = shinkansen + domestic 65;
   FlixBus 15/direction for every leg involving VIE (out_origin or ret_dest).
@@ -252,8 +258,9 @@ Route/legs/dates, stop, and duration limits are still validated per deal. Exact
   2026-09-17; occasional PX 412/403 recovered by the fresh-session retry). The
   ~80-combo/2h rate has NOT yet been watched over multiple runs — check the
   coverage/sweep stats and PX escalation after a day.
-- Skyscanner links on the page point to the Skyscanner search page (`_ss_url`), NOT the
-  agent deep link (agent deeplinks are stored but not rendered).
+- Skyscanner links on the page point to the Skyscanner search page (`_ss_url` for RT,
+  `_ss_multicity_url` `/transport/d/...` for OJ), NOT agent deeplinks (agent deeplinks
+  are no longer stored in `deals_json` — they were ~27 MB of dead weight).
 
 ## DB schema (flights.db / flights_local.db)
 
@@ -270,8 +277,8 @@ Route/legs/dates, stop, and duration limits are still validated per deal. Exact
    refetched when older than ttl_hours.
   Failed attempts retain last-good price/detail/fetched_at and only update attempt/error
   fields. Rows older than `max_rank_age_hours` are not published.
-- `price_history(key, price, fetched_at)` — appended per successful fetch (not used by
-  the page yet).
+- `price_history(key, price, fetched_at)` — appended only when a key's price changes
+  (not used for charts yet; `price_history_days = 30` retention in `[history]`).
 - `itinerary_history(run_ts, itin_key, kind, label, airfare, transfers, total)` — top-N
   snapshot per run; feeds deltas (prev run) and both charts. `(run_ts, itin_key)` is
   unique; startup removes old duplicates before creating the index. Rank-only renders
@@ -282,67 +289,69 @@ Route/legs/dates, stop, and duration limits are still validated per deal. Exact
   `skyscanner_attempts`). The legacy `skyscanner_discover_cursor` key is unused.
   Google scheduling is oldest-stale-first and needs no cursor.
 - `skyscanner_prices(key PK, origin, dest, d1, d2, total_results, deals_json,
-  fetched_at, adults, currency)` — deals_json = list of {price_raw, price_fmt, eur,
-  self_transfer, protected, agents, legs[{from,to,stops,dep,arr,dur_min,carriers}],
-  link(agent deeplink, stored not rendered)}. RT keys `vN_a|origin|dest|d1|d2`, OJ
+  fetched_at, adults, currency)` — deals_json = compact JSON list of {price_raw,
+  price_fmt, eur, self_transfer, protected, agents, legs[{from,to,stops,dep,arr,
+  dur_min,carriers}]} (agent deeplink `link` fields are omitted to avoid ~27 MB of
+  unused bloat). RT keys `vN_a|origin|dest|d1|d2`, OJ
   keys `vN_a|OJ|out_origin|in_city|out_city|home|d1|d2` (origin=out_origin column,
   dest=home column).
 - `skyscanner_attempts(key PK, last_attempt_at, last_success_at, last_error)` —
   per-combo refresh times; `last_success_at` drives the tiered scheduler.
-- `price_history`, `itinerary_history`, and `runs` use 180-day retention.
+- `itinerary_history` and `runs` use `retention_days` (180d); `price_history` uses
+  `price_history_days` (30d). Every non-`--rank-only` run calls `compact_db(conn, cfg)`
+  (strips legacy `link` fields, drops superseded cache-version rows, prunes expired
+  history, deduplicates consecutive unchanged `price_history` rows, and runs `VACUUM`
+  when space is freed) so `flights.db` stays ~30–45 MB, well below GitHub's 100 MB
+  file-size limit (previously hit 100.09 MB on 2026-11-28 and blocked CI pushes).
 
 ## HTML page (index.html)
 
-Template string `TEMPLATE` in render.py, placeholders `__*__` replaced in
-render_html. Styles live in the static `assets/results.css` (linked via `<link>`); the page
-order: header → compact summary cards → toolbar (EUR/HUF toggle + ALL filters) →
-ranking table → insights (Scan status panel + cheapest-per-route chart) →
-history charts → collapsible foot notes (`<details>`). Single merged ranking
-table (RT/OJ/SS mixed, sorted by total):
-columns # / Type (badge; SS rows add "via <agent>", plus a bold "indicative, checked
-Xh ago" note when stale) / Route / Outbound / Return / Days / Outbound leg / Return leg
-(RT: real paired return when available, else ≈ reference from best one-way; SS: legs
-from Skyscanner data) / Airfare (rows with bag fees show the bag-normalized total plus a
-"fare + bags" breakdown underneath) / Transfers / Total / Δ (vs previous run via
-itinerary_history) / Links (last column: ALL sources — Google GF link, + OJ second GF
-link, + Skyscanner page link for SS rows).
-Dialog (native `<dialog>`): full row details — airport names, times, durations
-(color-coded ≤20h green / ≤24h amber / >24h red — same in table), itemized costs one
-per line (base fare, per-airline/direction bag items when charged, transfers), all
-booking links.
-EUR/HUF toggle (huf_per_eur), sortable headers with ▲▼ indicator (default sort: Total
-asc). Stats strip: prices tracked (by kind), date pairs checked/planned,
+  `index.html` links `assets/results.css` + Plus Jakarta Sans font. Page
+  order: accent bar + hero header (route + window pills) → 4 live-updating summary
+  cards → toolbar card (EUR/HUF toggle + ALL filters + pill-switch Bag fees &
+  Transfers toggles) → ranking table → insights (Scan status panel +
+  cheapest-per-route chart) → collapsible foot notes (`<details>`) → history charts.
+  Single merged ranking table (RT/OJ/SS mixed):
+  columns # / Type (distinct badges for RT/OJ/OTA; SS rows add "via <agent>", plus a
+  bold "indicative, checked Xh ago" note when stale) / Route (2-line `.rleg` stack on
+  desktop, inline on mobile) / Outbound / Return / Days / Outbound leg / Return leg
+  (RT: real paired return when available, else ≈ reference from best one-way; SS: legs
+  from Skyscanner data) / Airfare (rows with bag fees show the bag-normalized total plus a
+  "fare + bags" breakdown underneath, dimmed when Bag fees is unchecked) / Transfers
+  (dimmed when Transfers is unchecked) / Total / Δ (vs previous run via
+  itinerary_history) / Links (last column: styled button pills for all sources —
+  `Google ↗` for RT, `Google out ↗` + `Google ret ↗` for OJ, + sky-blue `Skyscanner ↗`
+  for SS rows using `/transport/flights/...` for RT and `/transport/d/...` for OJ).
+Dialog (native `<dialog>`): full row details — 2-column leg cards on desktop, airport
+names, times, durations (color-coded pill tags ≤20h green / ≤24h amber / >24h red —
+same in table), itemized costs one per line (base fare, per-airline/direction bag items
+when charged, transfers), all booking links.
+EUR/HUF toggle (huf_per_eur), sortable headers with ▲▼ indicator (**default sort:
+Airfare asc**, `sortKey = 8`, switching to a new column defaults to ascending). Stats
+strip: prices tracked (by kind), date pairs checked/planned,
 newest/stalest cache age, history points, runs, this-run counts, plus Skyscanner
 coverage (checked/total pairs, stored rows, oldest check, full-sweep estimate).
 Client-side filters: departure city, source (All / Google RT+OJ / OTA Skyscanner),
 max leg hours (default `[ranking].max_leg_filter_hours` = 24; hides rows whose
 outbound OR return leg duration exceeds it — raise it to surface the cheap
-long-leg OTA rows stored up to `max_leg_hours_display`), a Bag fees checkbox
-(default on; unticking rewrites ANY row with bag fees to the base fare via
-`data-base-fare`/`data-bag`/`data-transfers` and re-sorts — the detail dialog
-follows the toggle), and a min/max trip-day
-range. Rows carry `data-out-dur`/`data-ret-dur` for the filter; legs without a
-known duration always pass. Summary cards are computed from the UNFILTERED
-ranking (they can disagree with the first visible row when filters hide rows).
-Rendering keeps the top `top_n` rows per
-`(departure city, trip days)` bucket, then the browser displays at most `top_n`
+long-leg OTA rows stored up to `max_leg_hours_display`), **Bag fees** toggle
+(**default unchecked**), **Transfers** toggle (**default unchecked**), and min/max
+trip-day range. `recalc()` runs on initial load and whenever either toggle changes,
+rewriting all row fares/totals, updating `#tbl`'s `no-bags`/`no-transfers` classes,
+updating all 4 summary cards live (price, label, and active pricing-mode badge), and
+re-sorting. Rows carry `data-out-dur`/`data-ret-dur` for the filter; legs without a
+known duration always pass. Summary cards are computed from the UNFILTERED candidate
+set (they can disagree with the first visible row when filters hide rows).
+Rendering keeps the union of the top `top_n` rows per `(departure city, trip days)`
+bucket by total AND by base airfare so default Airfare sorting never misses cheap-fare
+rows with higher transfer estimates, then the browser displays at most `top_n`
 matching rows under the active filters and sort order. Mobile (≤720px): the ranking
-table renders as stacked cards via CSS only — the thead is hidden and each row becomes
-a 2-column grid card showing only what matters: badge (+agent) top-left, big bold
-total top-right with a tiny muted caption stating what it includes ("incl bag +
-transfer fees" / "incl bag fees" / "incl transfer fees" / "base fare", driven by
-`no-bags`/`no-transfers` classes on `#tbl` set from the two checkboxes), route
-(semibold), departure → return dates meeting mid-card with a CSS arrow (no year —
-the window never crosses years, `fmt_date` is `%a %d %b`), both legs (the ONLY cells
-that keep tiny uppercase captions), and booking links as a full-width pill row.
-Hidden on mobile: rank (useless on cards), fare+bag breakdown, transfers value, Days
-cell, all other captions, airlines line inside legs, italic reference note (the
-detail dialog shows all of these). Selectors are scoped to `#tbl` so the dialog's
-cost table is untouched, and the DOM order is unchanged so sorting, filters, the
-toggles, and the dialog keep working (the JS reads `tr.children` indexes, not
-layout). The detail dialog becomes a bottom sheet with full-width booking links;
-its grand total follows both toggles (excluded items shown as "excluded by
-toggle" lines).
+table renders as stacked cards via CSS only (`#tbl tbody tr[hidden] { display: none; }`
+ensures client-side filters hide cards properly on mobile too) — the thead is hidden
+and each row becomes a 2-column grid card showing badge (+agent) top-left, big bold
+active price top-right with a muted caption stating what it includes ("base fare" /
+"incl bag fees" / "incl transfer fees" / "incl bag + transfer fees"), route, dates,
+both legs, and full-width booking link pills. The detail dialog becomes a bottom sheet.
 Summary cards: cheapest overall / round trip / open jaw / OTA (Skyscanner).
 Charts (Chart.js CDN): per-itinerary totals over runs (top history_top_n), cheapest
 overall per run.
@@ -474,6 +483,23 @@ OTA self-transfer combos — that gap is Skyscanner's value-add.
   indicative freshness labelling, coverage stats, source filter, OTA summary card,
   and optional Travelpayouts exploration boost: implemented, CI-validated (see
   status above).
+- 2026-12-12 bugfix + UI overhaul:
+  - Fixed CI push failure (`flights.db` hit 100.09 MB > GitHub's 100 MB limit since
+    2026-11-28): added `compact_db` (`VACUUM` + strip unused Skyscanner `link` fields
+    + drop legacy cache versions + deduplicate/30d-prune `price_history`), stopped
+    storing unused Skyscanner deeplinks, and only append `price_history` on price
+    change (~100 MB → ~30 MB).
+  - Fixed Google Flights `IndexError: list index out of range` on empty/short `ds:1`
+    payloads and empty RPC blocks, enabled RPC fallback whenever `_rpc_extras` is
+    present, and detected Google's `Verifying...` (`sgsync-verification`) interstitial
+    to trigger a 60s `gate.cooldown`.
+  - Fixed broken Skyscanner multi-city OJ link (`/transport/flights/multicity` 404 →
+    `/transport/d/{orig0}/{YYYY-MM-DD}/{dest0}/{orig1}/{YYYY-MM-DD}/{dest1}/`) and
+    labelled OJ Google links `Google out` / `Google ret`.
+  - Default sort changed to Airfare ascending with Bag fees and Transfers toggles
+    unchecked by default; summary cards update live with both toggles; fixed mobile
+    CSS `[hidden]` override so mobile filters actually hide non-matching rows;
+    redesigned `assets/results.css` + `render.py`.
 - Possible future work: Skyscanner internal
   calendar/flexible-date endpoint (one request could shortlist dozens of dates),
   month-grid mining (blocked on PX/flow complexity), residential proxy fallback,

@@ -36,7 +36,7 @@ from .config import (
     parse_args,
     setup_logging,
 )
-from .db import init_db
+from .db import compact_db, init_db
 from .google import (
     RequestGate,
     ReturnValidationError,
