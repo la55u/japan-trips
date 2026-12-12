@@ -95,14 +95,14 @@ push promptly (the DB is a binary file and cannot merge).
   the only HTML file on the site.
 - Summary cards (top of page, compact): cheapest overall / round trip / open jaw / OTA
   (Skyscanner).
-- Filters sit directly above the table: EUR/HUF toggle, departure-city selector, source
-  filter (Google / OTA), max single-leg duration (default 24 h — raise it to surface
-  cheap-but-slow OTA itineraries), minimum/maximum trip-day range, and *Bag fees* /
-  *Transfers* switches (both **off** by default so the table starts sorted by base
-  **Airfare** ascending). Toggling fees/transfer costs rewrites every row and summary
-  card live (the mobile cards caption what the price includes). Top-40 rows, sortable
-  by any column (▲/▼ indicator); the report retains enough candidates to show the best
-  40 for every configured city/day combination.
+- Filters sit directly above the table: EUR/HUF toggle, departure-city selector
+  (default **Budapest (BUD)**), source filter (Google / OTA), max single-leg duration
+  (default 35 h — raise it to surface cheap-but-slow OTA itineraries), minimum/maximum
+  trip-day range, and *Bag fees* / *Transfers* switches (both **off** by default so the
+  table starts sorted by base **Airfare** ascending). Toggling fees/transfer costs
+  rewrites every row and summary card live (the mobile cards caption what the price
+  includes). Top-40 rows, sortable by any column (▲/▼ indicator); the report retains
+  enough candidates to show the best 40 for every configured city/day combination.
 - Legs show route (hover airport codes for full names), local departure/arrival times,
   `(+n)` = arrival n days after departure, total duration in hours incl. layovers, stops,
   airlines, and Google Flights links to verify/book.

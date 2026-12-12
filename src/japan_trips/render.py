@@ -411,7 +411,7 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
         if not ts:
             return "none"
         d = datetime.fromisoformat(ts)
-        return d.strftime("%d %b %Y, %H:%M UTC")
+        return d.strftime("%d %b, %H:%M UTC")
 
     def _stats_age(ts):
         if not ts:
@@ -539,11 +539,12 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
     html_doc = html_doc.replace("__MAX_DAYS__", str(cfg["search"]["trip_max_days"]))
     html_doc = html_doc.replace(
         "__MAX_LEG_FILTER__",
-        str(cfg.get("ranking", {}).get("max_leg_filter_hours", 24)),
+        str(cfg.get("ranking", {}).get("max_leg_filter_hours", 35)),
     )
     city_names = {"BUD": "Budapest", "VIE": "Vienna"}
+    default_origin = "BUD" if "BUD" in cfg["search"]["origins"] else ""
     origin_options = '<option value="">All departure cities</option>' + "".join(
-        f'<option value="{html.escape(origin)}">'
+        f'<option{" selected" if origin == default_origin else ""} value="{html.escape(origin)}">'
         f"{html.escape(city_names.get(origin, origin))} ({html.escape(origin)})</option>"
         for origin in cfg["search"]["origins"]
     )
@@ -569,9 +570,7 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
     html_doc = html_doc.replace("__ITINS__", script_json(shown_json))
     html_doc = html_doc.replace(
         "__META__",
-        f"Generated {fmt_run_ts(run_ts)} · per-person prices from "
-        f"{cfg['search'].get('adults', 2)}-adult queries · "
-        f"previous run: {fmt_run_ts(prev_ts)}",
+        f"Updated {fmt_run_ts(run_ts)} · per person ({cfg['search'].get('adults', 2)} adults)",
     )
     html_doc = html_doc.replace(
         "__WINDOW__",
@@ -585,7 +584,8 @@ TEMPLATE = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BUD/VIE &harr; Tokyo/Osaka Flight Deals</title>
+<title>Japan Flights</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%E2%9C%88%EF%B8%8F%3C/text%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap">
@@ -599,10 +599,11 @@ TEMPLATE = """<!doctype html>
   <div class="top-row">
    <div class="brand">
     <span class="brand-dot" aria-hidden="true"></span>
-    <h1>BUD/VIE &harr; Tokyo/Osaka</h1>
+    <h1>Japan Flights</h1>
    </div>
    <div class="pills">
-    <span class="pill">__MIN_DAYS__&ndash;__MAX_DAYS__ days</span>
+    <span class="pill">BUD/VIE &harr; TYO/OSA</span>
+    <span class="pill">__MIN_DAYS__&ndash;__MAX_DAYS__d</span>
     <span class="pill pill-window" id="window">__WINDOW__</span>
    </div>
   </div>
@@ -693,7 +694,7 @@ __ROWS__
    Zero €60 + €30 cabin pp; full-service Asian carriers include both bags). Rates checked
    Sep 2026 — verify the exact amount at booking. Rows marked <i>indicative</i> were
    last checked more than a day ago — re-verify via the Skyscanner link before booking.
-   The <i>Max leg h</i> filter (default 24) hides rows where any single leg is longer —
+   The <i>Max leg h</i> filter (default __MAX_LEG_FILTER__) hides rows where any single leg is longer —
    raise it to uncover cheaper but slower OTA itineraries (durations turn red above 24h).
    By default the table sorts by base <i>Airfare</i> with <i>Bag fees</i> and <i>Transfers</i>
    unchecked — tick either toggle to add per-airline bag fees or transfer estimates and re-rank;

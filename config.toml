@@ -93,4 +93,4 @@ max_leg_hours = 30
 # max-leg filter; Google rows stay capped at max_leg_hours.
 max_leg_hours_display = 48
 # Default value of the browser-side "Max leg h" filter.
-max_leg_filter_hours = 24
+max_leg_filter_hours = 35

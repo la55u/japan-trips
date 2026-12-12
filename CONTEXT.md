@@ -187,8 +187,8 @@ Other validation errors (e.g. ReturnValidationError) still count as failures.
 - `[ranking].max_leg_hours` excludes options with a known leg over 30 hours; the
   cheapest eligible option is selected from each Google response. OTA deals with legs
   up to `[ranking].max_leg_hours_display` (48) are still stored and ranked — the
-  browser's "Max leg h" filter (`[ranking].max_leg_filter_hours`, default 24) hides
-  them by default so cheap-but-slow OTA itineraries can be found manually.
+  browser's "Max leg h" filter (`[ranking].max_leg_filter_hours`, default 35) hides
+  longer ones by default so cheap-but-slow OTA itineraries can be found manually.
 
 ## Skyscanner pipeline (secondary source)
 
@@ -333,8 +333,9 @@ Airfare asc**, `sortKey = 8`, switching to a new column defaults to ascending). 
 strip: prices tracked (by kind), date pairs checked/planned,
 newest/stalest cache age, history points, runs, this-run counts, plus Skyscanner
 coverage (checked/total pairs, stored rows, oldest check, full-sweep estimate).
-Client-side filters: departure city, source (All / Google RT+OJ / OTA Skyscanner),
-max leg hours (default `[ranking].max_leg_filter_hours` = 24; hides rows whose
+Client-side filters: departure city (**Budapest (`BUD`) selected by default**),
+source (All / Google RT+OJ / OTA Skyscanner),
+max leg hours (default `[ranking].max_leg_filter_hours` = 35; hides rows whose
 outbound OR return leg duration exceeds it — raise it to surface the cheap
 long-leg OTA rows stored up to `max_leg_hours_display`), **Bag fees** toggle
 (**default unchecked**), **Transfers** toggle (**default unchecked**), and min/max
