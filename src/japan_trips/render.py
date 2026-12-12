@@ -294,70 +294,118 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
             }
         )
 
-    hist_top = itins[: cfg["scan"]["history_top_n"]]
-    chart_labels = []
-    chart_series = {it["key"]: [] for it in hist_top}
-    series_meta = {it["key"]: it for it in hist_top}
+    def _pareto(records, price_fn):
+        """Keep the non-dominated (max_h asc, price asc) frontier so client-side
+        Max-leg-h filtering stays exact with only ~2-4 records per bucket."""
+        best = float("inf")
+        out = []
+        for rec in sorted(records, key=lambda x: (x["h"], price_fn(x))):
+            p = price_fn(rec)
+            if p < best:
+                best = p
+                out.append(rec)
+        return out
+
+    def _compact_bucket(records):
+        if not records:
+            return []
+        by_base = _pareto(records, lambda r: r["b"])
+        by_all = _pareto(records, lambda r: r["b"] + r["g"] + r["t"])
+        seen_ids = set()
+        merged = []
+        for rec in by_base + by_all:
+            key = (rec["h"], rec["b"], rec["g"], rec["t"], rec.get("d1", ""), rec["d"])
+            if key not in seen_ids:
+                seen_ids.add(key)
+                merged.append(rec)
+        merged.sort(key=lambda r: (r["h"], r["b"]))
+        return merged
+
+    # Build compact per-departure-date and per-route datasets for live charts.
+    cal_buckets = {}
+    route_buckets = {}
+    for it in itins:
+        o_det, r_det = it.get("out_detail"), it.get("ret_detail")
+        out_h = o_det.get("dur_h") if isinstance(o_det, dict) else None
+        ret_h = r_det.get("dur_h") if isinstance(r_det, dict) else None
+        max_h = round(max((h for h in (out_h, ret_h) if h is not None), default=0.0), 1)
+        src = "ota" if it["kind"] == "SS" else "google"
+        orig = it["out_origin"]
+        is_oj = it["kind"] == "OJ" or (it["kind"] == "SS" and it.get("ss_oj"))
+        route_grp = f"{orig} Open jaw" if is_oj else f"{orig} → {it['in_city']}"
+        days = (date.fromisoformat(it["d2"]) - date.fromisoformat(it["d1"])).days
+        airlines = (
+            ", ".join((o_det.get("airlines") or [])[:2])
+            if isinstance(o_det, dict)
+            else ""
+        )
+        base = round(it.get("fare_base", it["airfare"]), 1)
+        bag = round(it.get("bag_fee_pp") or 0.0, 1)
+        tr = round(it["transfers"], 1)
+        route_short = (
+            f"{orig}→{it['in_city']} · {it['out_city']}→{it['ret_dest']}"
+            if is_oj
+            else f"{orig}→{it['in_city']}"
+        )
+        cal_buckets.setdefault((it["d1"], orig, src), []).append(
+            {
+                "o": orig,
+                "s": src,
+                "h": max_h,
+                "b": base,
+                "g": bag,
+                "t": tr,
+                "d": days,
+                "r": route_short,
+                "a": airlines,
+            }
+        )
+        route_buckets.setdefault((route_grp, src), []).append(
+            {
+                "s": src,
+                "h": max_h,
+                "b": base,
+                "g": bag,
+                "t": tr,
+                "d1": it["d1"],
+                "d": days,
+                "a": airlines,
+            }
+        )
+
+    cal_dates = sorted({d1 for d1, _, _ in cal_buckets})
+    cal_items = {}
+    for (d1, _orig, _src), recs in cal_buckets.items():
+        cal_items.setdefault(d1, []).extend(_compact_bucket(recs))
+    cal_chart_data = {"dates": cal_dates, "items": cal_items}
+
+    origins_cfg = cfg["search"]["origins"]
+    dests_cfg = cfg["search"]["destinations"]
+    route_order = []
+    for orig in origins_cfg:
+        for dest in dests_cfg:
+            route_order.append(f"{orig} → {dest}")
+        route_order.append(f"{orig} Open jaw")
+    route_items = {}
+    for (r_grp, _src), recs in route_buckets.items():
+        route_items.setdefault(r_grp, []).extend(_compact_bucket(recs))
+    route_chart_data = {"routes": route_order, "items": route_items}
+
+    # Daily price floor history (1 point per calendar day instead of 700+ hourly runs).
     history_cutoff = (
         datetime.now(UTC)
         - timedelta(days=cfg.get("history", {}).get("retention_days", 180))
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
-    hist_rows = conn.execute(
-        "SELECT run_ts, itin_key, total FROM itinerary_history "
-        "WHERE run_ts>=? ORDER BY run_ts",
+    daily_rows = conn.execute(
+        "SELECT substr(run_ts, 1, 10) AS day, MIN(total), MIN(airfare) "
+        "FROM itinerary_history WHERE run_ts>=? GROUP BY day ORDER BY day",
         (history_cutoff,),
     ).fetchall()
-    by_run = {}
-    for ts, k, total in hist_rows:
-        by_run.setdefault(ts, {})[k] = total
-    all_run_ts = sorted({ts for ts, _, _ in hist_rows})
-    for ts in all_run_ts:
-        short = ts[5:16].replace("T", " ")
-        chart_labels.append(short)
-        for k, values in chart_series.items():
-            values.append(by_run.get(ts, {}).get(k))
-
-    best_per_run = []
-    for ts in all_run_ts:
-        vals = [v for v in by_run.get(ts, {}).values() if v is not None]
-        best_per_run.append(min(vals) if vals else None)
-
-    datasets = []
-    palette = ["#2563eb", "#ea580c", "#0891b2", "#7c3aed", "#059669", "#db2777"]
-    for idx, (k, vals) in enumerate(chart_series.items()):
-        meta = series_meta[k]
-        datasets.append(
-            {
-                "label": meta["label"],
-                "data": vals,
-                "borderColor": palette[idx % len(palette)],
-                "backgroundColor": palette[idx % len(palette)],
-                "spanGaps": True,
-                "tension": 0.3,
-                "borderWidth": 2,
-                "pointRadius": 2.5,
-                "pointHoverRadius": 5,
-            }
-        )
-
-    chart_data = {"labels": chart_labels, "datasets": datasets}
-    best_chart = {
-        "labels": chart_labels,
-        "datasets": [
-            {
-                "label": "Cheapest total (EUR/person)",
-                "data": best_per_run,
-                "borderColor": "#2563eb",
-                "backgroundColor": "rgba(37, 99, 235, 0.10)",
-                "fill": True,
-                "spanGaps": True,
-                "tension": 0.3,
-                "borderWidth": 2.2,
-                "pointRadius": 2,
-                "pointHoverRadius": 5,
-            }
-        ],
-    }
+    hist_daily = [
+        {"d": day, "tot": round(float(tot), 1), "air": round(float(air), 1)}
+        for day, tot, air in daily_rows
+        if tot is not None and air is not None
+    ]
 
     def fmt_run_ts(ts):
         if not ts:
@@ -481,35 +529,6 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
             f'<span class="sval">{html.escape(str(value))}{sub_html}</span></div>'
         )
 
-    # cheapest deal per route over runs (from itinerary_history keys)
-    route_best = {}
-    for ts, k, total in hist_rows:
-        parts = k.split("|")
-        if parts[0] == "SS" and len(parts) >= 6 and parts[1] == "OJ":
-            route = f"{parts[2]}→{parts[3]}+{parts[4]}→{parts[5]}"
-        elif len(parts) >= 3 and parts[0] in ("RT", "OJ", "SS"):
-            route = f"{parts[1]}→{parts[2]}"
-        else:
-            continue
-        per_run = route_best.setdefault(ts, {})
-        if route not in per_run or total < per_run[route]:
-            per_run[route] = total
-    route_names = sorted({r for d in route_best.values() for r in d})
-    route_datasets = []
-    for idx, route in enumerate(route_names):
-        route_datasets.append(
-            {
-                "label": route,
-                "data": [route_best.get(ts, {}).get(route) for ts in all_run_ts],
-                "borderColor": palette[idx % len(palette)],
-                "backgroundColor": palette[idx % len(palette)],
-                "spanGaps": True,
-                "tension": 0.25,
-                "pointRadius": 2,
-            }
-        )
-    route_chart = {"labels": chart_labels, "datasets": route_datasets}
-
     html_doc = TEMPLATE
     html_doc = html_doc.replace("__RUN_TS__", run_ts)
     html_doc = html_doc.replace("__HUF__", str(huf))
@@ -540,13 +559,14 @@ def render_html(cfg, itins, prev, prev_ts, run_ts, conn, args, progress):
     html_doc = html_doc.replace("__ROWS__", "\n".join(rows_html))
 
     def script_json(value):
-        return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).replace(
+            "<", "\\u003c"
+        )
 
-    html_doc = html_doc.replace("__ROUTE_CHART__", script_json(route_chart))
-
+    html_doc = html_doc.replace("__CAL_DATA__", script_json(cal_chart_data))
+    html_doc = html_doc.replace("__ROUTE_DATA__", script_json(route_chart_data))
+    html_doc = html_doc.replace("__HIST_DAILY__", script_json(hist_daily))
     html_doc = html_doc.replace("__ITINS__", script_json(shown_json))
-    html_doc = html_doc.replace("__CHART_DATA__", script_json(chart_data))
-    html_doc = html_doc.replace("__BEST_CHART__", script_json(best_chart))
     html_doc = html_doc.replace(
         "__META__",
         f"Generated {fmt_run_ts(run_ts)} · per-person prices from "
@@ -569,7 +589,7 @@ TEMPLATE = """<!doctype html>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap">
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+<script src="https://unpkg.com/chart.js@4.4.3/dist/chart.umd.js" onerror="var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js';s.onload=function(){if(typeof updateCharts==='function')updateCharts();};document.head.appendChild(s);"></script>
 <link rel="stylesheet" href="assets/results.css">
 </head>
 <body>
@@ -648,7 +668,19 @@ __ROWS__
     <h3>Scan status</h3>
     <div class="stat-grid">__STATS__</div>
    </div>
-   <div class="chart-box"><h3>Cheapest per route &mdash; over runs</h3><canvas id="c3"></canvas></div>
+   <div class="chart-box">
+    <div class="chart-head">
+     <div>
+      <h3>Cheapest fare by departure date</h3>
+      <div class="chart-sub" id="c3-sub">Lowest fare per departure day · follows active filters</div>
+     </div>
+     <div class="chart-seg" role="group" aria-label="Calendar grouping">
+      <button id="cal-origin" class="active" onclick="setCalMode('origin')">BUD vs VIE</button>
+      <button id="cal-source" onclick="setCalMode('source')">Google vs OTA</button>
+     </div>
+    </div>
+    <div class="chart-canvas"><canvas id="c3"></canvas></div>
+   </div>
   </div>
   <details class="foot-details">
    <summary>About the data &amp; how to read the table</summary>
@@ -679,8 +711,29 @@ __ROWS__
    Airport codes carry full names on hover &mdash; or click any row for a detail card.</p>
   </details>
   <div class="charts">
-   <div class="chart-box"><h3>Top itineraries &mdash; total price over runs</h3><canvas id="c1"></canvas></div>
-   <div class="chart-box"><h3>Cheapest overall over runs</h3><canvas id="c2"></canvas></div>
+   <div class="chart-box">
+    <div class="chart-head">
+     <div>
+      <h3>Best deal by route &mdash; Google vs OTA</h3>
+      <div class="chart-sub" id="c1-sub">Side-by-side lowest fare per route · follows active filters</div>
+     </div>
+    </div>
+    <div class="chart-canvas"><canvas id="c1"></canvas></div>
+   </div>
+   <div class="chart-box">
+    <div class="chart-head">
+     <div>
+      <h3>Price history &mdash; daily floor</h3>
+      <div class="chart-kpis" id="c2-kpis"></div>
+     </div>
+     <div class="chart-seg" role="group" aria-label="History window">
+      <button id="hist-14" onclick="setHistRange(14)">14d</button>
+      <button id="hist-30" class="active" onclick="setHistRange(30)">30d</button>
+      <button id="hist-0" onclick="setHistRange(0)">All</button>
+     </div>
+    </div>
+    <div class="chart-canvas"><canvas id="c2"></canvas></div>
+   </div>
   </div>
 </div>
 <dialog id="dlg">
@@ -705,6 +758,7 @@ function apply() {
   document.getElementById('btn-eur').classList.toggle('active', cur === 'EUR');
   document.getElementById('btn-huf').classList.toggle('active', cur === 'HUF');
   redrawSort();
+  if (typeof updateCharts === 'function') updateCharts();
 }
 document.querySelectorAll('#tbl th[data-k]').forEach(th => {
   th.dataset.label = th.innerHTML;
@@ -842,9 +896,9 @@ document.getElementById('filter-bags').addEventListener('change', recalc);
 document.getElementById('filter-transfers').addEventListener('change', recalc);
 document.getElementById('filter-origin').addEventListener('change', applyFilters);
 document.getElementById('filter-source').addEventListener('change', applyFilters);
-document.getElementById('filter-days-min').addEventListener('input', applyFilters);
-document.getElementById('filter-days-max').addEventListener('input', applyFilters);
-document.getElementById('filter-leg-max').addEventListener('input', applyFilters);
+document.getElementById('filter-days-min').addEventListener('input', () => { applyFilters(); updateCharts(); });
+document.getElementById('filter-days-max').addEventListener('input', () => { applyFilters(); updateCharts(); });
+document.getElementById('filter-leg-max').addEventListener('input', () => { applyFilters(); updateCharts(); });
 const ITINS = __ITINS__;
 function fdate(iso) {
   return new Date(iso + 'T12:00:00').toLocaleDateString('en-GB',
@@ -948,30 +1002,254 @@ document.querySelectorAll('#tbl tbody tr').forEach(tr => {
   });
 });
 dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });
-const chartData = __CHART_DATA__;
-const bestChart = __BEST_CHART__;
-const routeChart = __ROUTE_CHART__;
-const chartOpts = {
-  responsive: true,
-  interaction: { mode: 'index', intersect: false },
-  scales: {
-    x: { grid: { display: false }, ticks: { maxTicksLimit: 8, font: { size: 11 }, color: '#64748b' } },
-    y: { grid: { color: 'rgba(15, 23, 42, 0.06)' }, border: { display: false },
-         ticks: { font: { size: 11 }, color: '#64748b', callback: v => v + ' €' } }
-  },
-  plugins: {
-    legend: { position: 'bottom', labels: { usePointStyle: true, boxWidth: 8, padding: 14, font: { size: 11 }, color: '#475569' } },
-    tooltip: { backgroundColor: '#0f172a', padding: 10, cornerRadius: 8, titleFont: { size: 11 }, bodyFont: { size: 11 } }
-  }
-};
-if (typeof Chart !== 'undefined') {
-  Chart.defaults.font.family = '"Plus Jakarta Sans", system-ui, -apple-system, sans-serif';
-  new Chart(document.getElementById('c3'), { type: 'line', data: routeChart, options: chartOpts });
-  new Chart(document.getElementById('c1'), { type: 'line', data: chartData, options: chartOpts });
-  new Chart(document.getElementById('c2'), {
-    type: 'line', data: bestChart,
-    options: { ...chartOpts, plugins: { ...chartOpts.plugins, legend: { display: false } } }
+const CAL_DATA = __CAL_DATA__;
+const ROUTE_DATA = __ROUTE_DATA__;
+const HIST_DAILY = __HIST_DAILY__;
+let calMode = 'origin', histRange = 30;
+let c3Chart = null, c1Chart = null, c2Chart = null;
+function setCalMode(m) {
+  calMode = m;
+  document.getElementById('cal-origin').classList.toggle('active', m === 'origin');
+  document.getElementById('cal-source').classList.toggle('active', m === 'source');
+  updateCharts();
+}
+function setHistRange(days) {
+  histRange = days;
+  [14, 30, 0].forEach(d => {
+    const el = document.getElementById('hist-' + d);
+    if (el) el.classList.toggle('active', d === days);
   });
+  updateCharts();
+}
+function shortDate(iso) {
+  const dt = new Date(iso + 'T12:00:00');
+  return dt.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
+}
+function curVal(eur) {
+  if (eur == null) return null;
+  return cur === 'EUR' ? Math.round(eur) : Math.round(eur * HUF);
+}
+function fmtAxis(v) {
+  if (cur === 'EUR') return Math.round(v).toLocaleString('en') + ' €';
+  return Math.round(v / 1000) + 'k Ft';
+}
+function recPrice(r) {
+  return r.b + (includeBags ? r.g : 0) + (includeTransfers ? r.t : 0);
+}
+function makeGrad(ctx, rgbaTop, rgbaBot) {
+  const g = ctx.createLinearGradient(0, 0, 0, 240);
+  g.addColorStop(0, rgbaTop);
+  g.addColorStop(1, rgbaBot);
+  return g;
+}
+function baseChartOpts(tooltipCb) {
+  return {
+    responsive: true,
+    maintainAspectRatio: false,
+    interaction: { mode: 'index', intersect: false },
+    scales: {
+      x: {
+        grid: { display: false },
+        border: { display: false },
+        ticks: { maxTicksLimit: 9, maxRotation: 0, autoSkipPadding: 14, font: { size: 11 }, color: '#64748b' }
+      },
+      y: {
+        grid: { color: 'rgba(15, 23, 42, 0.06)', drawTicks: false },
+        border: { display: false, dash: [3, 3] },
+        ticks: { padding: 8, maxTicksLimit: 6, font: { size: 11 }, color: '#64748b', callback: fmtAxis }
+      }
+    },
+    plugins: {
+      legend: {
+        position: 'bottom',
+        labels: { usePointStyle: true, pointStyle: 'circle', boxWidth: 7, boxHeight: 7, padding: 14, font: { size: 11, weight: '600' }, color: '#475569' }
+      },
+      tooltip: {
+        backgroundColor: '#0f172a',
+        titleColor: '#f8fafc',
+        bodyColor: '#e2e8f0',
+        borderColor: 'rgba(255,255,255,0.08)',
+        borderWidth: 1,
+        padding: 11,
+        cornerRadius: 10,
+        displayColors: true,
+        boxPadding: 5,
+        titleFont: { size: 12, weight: '700' },
+        bodyFont: { size: 11 },
+        callbacks: tooltipCb
+      }
+    }
+  };
+}
+function updateCharts() {
+  const maxLeg = Number(document.getElementById('filter-leg-max').value) || 0;
+  const rawMin = Number(document.getElementById('filter-days-min').value);
+  const rawMax = Number(document.getElementById('filter-days-max').value);
+  const minDays = Math.min(rawMin, rawMax), maxDays = Math.max(rawMin, rawMax);
+  const okRec = r => (!maxLeg || !r.h || r.h <= maxLeg) && r.d >= minDays && r.d <= maxDays;
+
+  // Always update history KPI chips even if Chart.js is still loading
+  const slice = histRange > 0 && HIST_DAILY.length > histRange
+    ? HIST_DAILY.slice(-histRange)
+    : HIST_DAILY;
+  const eurVals = slice.map(x => includeTransfers ? x.tot : x.air);
+  const kpiEl = document.getElementById('c2-kpis');
+  if (kpiEl) {
+    if (eurVals.length) {
+      const latest = eurVals[eurVals.length - 1];
+      const low = Math.min(...eurVals), high = Math.max(...eurVals);
+      const modeTxt = includeTransfers ? 'incl. transfers' : 'airfare';
+      kpiEl.innerHTML =
+        `<span class="kpi-chip">Latest <b>${fmt(latest)}</b></span>` +
+        `<span class="kpi-chip kpi-good">Low <b>${fmt(low)}</b></span>` +
+        `<span class="kpi-chip">High <b>${fmt(high)}</b></span>` +
+        `<span class="kpi-note">${modeTxt}</span>`;
+    } else {
+      kpiEl.innerHTML = '<span class="kpi-note">No history recorded yet</span>';
+    }
+  }
+  if (typeof Chart === 'undefined') return;
+  Chart.defaults.font.family = '"Plus Jakarta Sans", system-ui, -apple-system, sans-serif';
+
+  // --- C3: Cheapest fare by departure date ---
+  const c3El = document.getElementById('c3');
+  if (c3El) {
+    const ctx3 = c3El.getContext('2d');
+    const dates = CAL_DATA.dates || [];
+    const labels = dates.map(shortDate);
+    const groups = calMode === 'origin'
+      ? [
+          { key: 'BUD', label: 'Budapest (BUD)', match: r => r.o === 'BUD', color: '#2563eb', top: 'rgba(37,99,235,0.16)', bot: 'rgba(37,99,235,0.0)' },
+          { key: 'VIE', label: 'Vienna (VIE)', match: r => r.o === 'VIE', color: '#f97316', top: 'rgba(249,115,22,0.12)', bot: 'rgba(249,115,22,0.0)' }
+        ]
+      : [
+          { key: 'google', label: 'Google (RT / OJ)', match: r => r.s === 'google', color: '#4f46e5', top: 'rgba(79,70,229,0.12)', bot: 'rgba(79,70,229,0.0)' },
+          { key: 'ota', label: 'OTA (Skyscanner)', match: r => r.s === 'ota', color: '#0284c7', top: 'rgba(2,132,199,0.16)', bot: 'rgba(2,132,199,0.0)' }
+        ];
+    const metaByDs = [];
+    const datasets = groups.map(g => {
+      const vals = [], metas = [];
+      for (const d1 of dates) {
+        const list = (CAL_DATA.items[d1] || []).filter(r => g.match(r) && okRec(r));
+        let best = null, bestP = Infinity;
+        for (const r of list) {
+          const p = recPrice(r);
+          if (p < bestP) { bestP = p; best = r; }
+        }
+        vals.push(best ? curVal(bestP) : null);
+        metas.push(best);
+      }
+      metaByDs.push(metas);
+      return {
+        label: g.label,
+        data: vals,
+        borderColor: g.color,
+        backgroundColor: makeGrad(ctx3, g.top, g.bot),
+        fill: true,
+        spanGaps: true,
+        tension: 0.3,
+        borderWidth: 2.2,
+        pointRadius: 0,
+        pointHoverRadius: 5,
+        pointHoverBackgroundColor: g.color,
+        pointHoverBorderColor: '#fff',
+        pointHoverBorderWidth: 2,
+      };
+    });
+    const opts3 = baseChartOpts({
+      title: items => items.length ? fdate(dates[items[0].dataIndex]) : '',
+      label: ctx => {
+        const m = metaByDs[ctx.datasetIndex]?.[ctx.dataIndex];
+        if (!m) return null;
+        const p = fmt(recPrice(m));
+        const extra = [m.r, m.d + 'd', m.a].filter(Boolean).join(' · ');
+        return ` ${ctx.dataset.label}: ${p} (${extra})`;
+      }
+    });
+    if (c3Chart) c3Chart.destroy();
+    c3Chart = new Chart(ctx3, { type: 'line', data: { labels, datasets }, options: opts3 });
+  }
+
+  // --- C1: Best deal by route (Google vs OTA grouped bars) ---
+  const c1El = document.getElementById('c1');
+  if (c1El) {
+    const routes = ROUTE_DATA.routes || [];
+    const metaG = [], metaO = [];
+    const dataG = [], dataO = [];
+    for (const rName of routes) {
+      const list = (ROUTE_DATA.items[rName] || []).filter(okRec);
+      let bestG = null, pG = Infinity, bestO = null, pO = Infinity;
+      for (const r of list) {
+        const p = recPrice(r);
+        if (r.s === 'google' && p < pG) { pG = p; bestG = r; }
+        if (r.s === 'ota' && p < pO) { pO = p; bestO = r; }
+      }
+      dataG.push(bestG ? curVal(pG) : null);
+      dataO.push(bestO ? curVal(pO) : null);
+      metaG.push(bestG);
+      metaO.push(bestO);
+    }
+    const opts1 = baseChartOpts({
+      label: ctx => {
+        const m = (ctx.datasetIndex === 0 ? metaG : metaO)[ctx.dataIndex];
+        if (!m) return ` ${ctx.dataset.label}: no match`;
+        const extra = [shortDate(m.d1), m.d + 'd', m.a].filter(Boolean).join(' · ');
+        return ` ${ctx.dataset.label}: ${fmt(recPrice(m))} (${extra})`;
+      }
+    });
+    opts1.scales.x.ticks.maxTicksLimit = 10;
+    const ds1 = [
+      { label: 'Google', data: dataG, backgroundColor: '#4f46e5', hoverBackgroundColor: '#4338ca', borderRadius: 6, borderSkipped: false, maxBarThickness: 28 },
+      { label: 'OTA (Skyscanner)', data: dataO, backgroundColor: '#0ea5e9', hoverBackgroundColor: '#0284c7', borderRadius: 6, borderSkipped: false, maxBarThickness: 28 }
+    ];
+    if (c1Chart) c1Chart.destroy();
+    c1Chart = new Chart(c1El.getContext('2d'), { type: 'bar', data: { labels: routes, datasets: ds1 }, options: opts1 });
+  }
+
+  // --- C2: Price history — daily floor + 7d moving average ---
+  const c2El = document.getElementById('c2');
+  if (c2El) {
+    const ctx2 = c2El.getContext('2d');
+    const labels2 = slice.map(x => shortDate(x.d));
+    const vals2 = eurVals.map(curVal);
+    const ma7 = eurVals.map((_, i) => {
+      const w = eurVals.slice(Math.max(0, i - 6), i + 1);
+      return curVal(w.reduce((a, b) => a + b, 0) / w.length);
+    });
+    const opts2 = baseChartOpts({
+      title: items => items.length ? fdate(slice[items[0].dataIndex].d) : '',
+      label: ctx => ctx.raw == null ? null : ` ${ctx.dataset.label}: ${fmt(cur === 'EUR' ? ctx.raw : ctx.raw / HUF)}`
+    });
+    const ds2 = [
+      {
+        label: includeTransfers ? 'Daily lowest total' : 'Daily lowest airfare',
+        data: vals2,
+        borderColor: '#2563eb',
+        backgroundColor: makeGrad(ctx2, 'rgba(37,99,235,0.18)', 'rgba(37,99,235,0.0)'),
+        fill: true,
+        tension: 0.28,
+        borderWidth: 2.3,
+        pointRadius: slice.length <= 16 ? 2.5 : 0,
+        pointHoverRadius: 5,
+        pointHoverBackgroundColor: '#2563eb',
+        pointHoverBorderColor: '#fff',
+        pointHoverBorderWidth: 2,
+      },
+      {
+        label: '7-day avg',
+        data: ma7,
+        borderColor: '#94a3b8',
+        borderDash: [5, 4],
+        fill: false,
+        tension: 0.35,
+        borderWidth: 1.6,
+        pointRadius: 0,
+        pointHoverRadius: 4,
+      }
+    ];
+    if (c2Chart) c2Chart.destroy();
+    c2Chart = new Chart(ctx2, { type: 'line', data: { labels: labels2, datasets: ds2 }, options: opts2 });
+  }
 }
 recalc();
 </script>

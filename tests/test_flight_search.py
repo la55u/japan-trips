@@ -1167,6 +1167,13 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn("match-count", rendered)
         self.assertIn("Scan status", rendered)
         self.assertIn('id="c3"', rendered)
+        self.assertIn('id="c1"', rendered)
+        self.assertIn('id="c2"', rendered)
+        self.assertIn("const CAL_DATA =", rendered)
+        self.assertIn("const ROUTE_DATA =", rendered)
+        self.assertIn("const HIST_DAILY =", rendered)
+        self.assertIn('id="cal-origin"', rendered)
+        self.assertIn('id="hist-30"', rendered)
         self.assertIn("<details", rendered)
         self.assertNotIn("data-eur-total", rendered.split("</thead>")[0])
 

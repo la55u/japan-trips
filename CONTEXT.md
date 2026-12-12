@@ -310,7 +310,9 @@ Route/legs/dates, stop, and duration limits are still validated per deal. Exact
   order: accent bar + hero header (route + window pills) → 4 live-updating summary
   cards → toolbar card (EUR/HUF toggle + ALL filters + pill-switch Bag fees &
   Transfers toggles) → ranking table → insights (Scan status panel +
-  cheapest-per-route chart) → collapsible foot notes (`<details>`) → history charts.
+  "Cheapest fare by departure date" calendar chart `#c3`) → collapsible foot notes
+  (`<details>`) → bottom charts ("Best deal by route — Google vs OTA" `#c1` +
+  "Price history — daily floor" `#c2`).
   Single merged ranking table (RT/OJ/SS mixed):
   columns # / Type (distinct badges for RT/OJ/OTA; SS rows add "via <agent>", plus a
   bold "indicative, checked Xh ago" note when stale) / Route (2-line `.rleg` stack on
@@ -352,9 +354,21 @@ and each row becomes a 2-column grid card showing badge (+agent) top-left, big b
 active price top-right with a muted caption stating what it includes ("base fare" /
 "incl bag fees" / "incl transfer fees" / "incl bag + transfer fees"), route, dates,
 both legs, and full-width booking link pills. The detail dialog becomes a bottom sheet.
-Summary cards: cheapest overall / round trip / open jaw / OTA (Skyscanner).
-Charts (Chart.js CDN): per-itinerary totals over runs (top history_top_n), cheapest
-overall per run.
+Summary cards: cheapest overall / round trip / open jaw / OTA (Skyscanner), updated
+live by `recalc()` to match active Bag fees, Transfers, and currency toggles.
+Charts (Chart.js via unpkg with jsdelivr fallback, all EUR/HUF-aware and live-reactive):
+- `#c3` ("Cheapest fare by departure date"): smooth dual-line travel-calendar curve
+  across the whole departure window (`CAL_DATA`, Pareto-compacted per `(d1, origin,
+  source)`), with `BUD vs VIE` / `Google vs OTA` toggle; reacts live to currency, Bag
+  fees, Transfers, Max leg h, and trip days, with rich route/airline tooltips.
+- `#c1` ("Best deal by route — Google vs OTA"): grouped rounded bar chart comparing
+  Google vs OTA across all routes (`BUD/VIE → TYO/OSA` + Open jaw, `ROUTE_DATA`),
+  reacting live to all active filters/toggles.
+- `#c2` ("Price history — daily floor"): daily aggregated minimums from
+  `itinerary_history` (`HIST_DAILY`, 1 point/day instead of 700+ noisy hourly runs)
+  with soft gradient fill, 7-day moving average trendline, `14d` / `30d` (default) /
+  `All` window pills, and live Latest / Low / High KPI chips (reacts to currency +
+  Transfers toggle).
 
 ## CI workflows
 

@@ -111,7 +111,10 @@ push promptly (the DB is a binary file and cannot merge).
 - Δ column shows price movement vs the previous run.
 - Click/tap any row for a detail card (native HTML dialog): full airport names, times,
   durations, itemized cost breakdown, and Google Flights links.
-- Two Chart.js charts: per-itinerary price history and cheapest-overall-per-run trend.
+- Three interactive Chart.js charts (all currency- and filter-aware): cheapest fare by
+  departure date (`BUD vs VIE` / `Google vs OTA`), best deal by route (Google vs OTA
+  grouped bars), and daily price-floor history with 7-day average (`14d` / `30d` / `All`
+  plus Latest / Low / High KPI chips).
 
 ## Caching & history (SQLite)
 
